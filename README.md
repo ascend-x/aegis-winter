@@ -4,6 +4,10 @@
 
 A relief team has 200 donated blankets and four vans. One van breaks down, two volunteers claim the same pickup, and a shelter calls to say it has enough supplies. Aegis Winter lets the coordinator test the breakdown, assign a single owner to each pickup and account for every returned blanket.
 
+**[Open the live Delhi shelter directory](https://13.205.224.71/)** · [Service health](https://13.205.224.71/ready)
+
+Browse shelters and export the directory without signing in. Dispatch requires a private operator key. Use the local setup below to try both roles with your own keys and inventory.
+
 [Quick start](#quick-start) · [Architecture](#architecture) · [Try the dispatch scenario](#try-the-dispatch-scenario) · [AWS deployment](#aws-deployment) · [Tests](#verification) · [Winter Hacks write-up](submission/WRITEUP.md)
 
 ![Aegis Winter dispatch screen with Delhi shelter locations, vehicle routes, inventory and a shelter review queue](docs/dispatch.jpg)
@@ -102,7 +106,26 @@ This is one possible ordering. Either volunteer can win. The [concurrency test](
 
 ## AWS deployment
 
-The [CDK stack](infra/stack.cjs) defines an optional deployment across two availability zones. The diagram describes the provisionable infrastructure. The published project was tested locally.
+### Live deployment in Mumbai
+
+The [public site](https://13.205.224.71/) runs on one EC2 instance in `ap-south-1`. CloudFormation provisions the host, Elastic IP, IAM role and DynamoDB table. Sessions and real-time updates depend on the host. A host outage interrupts service. See the [deployment files and operations guide](infra/aws-live/README.md).
+
+```mermaid
+flowchart LR
+    client["Browser"] -->|HTTPS and WSS| proxy
+    subgraph ec2["EC2 · Mumbai"]
+        proxy["Caddy"] --> api["FastAPI workers and Next.js static export"]
+        api --> ai["Qwen scenario interpretation"]
+        api --> route["OR-Tools and OSRM"]
+        api --> cache["Valkey over TLS"]
+    end
+    api -->|Inventory and audit records| db[("DynamoDB")]
+    api -->|Refresh| sources["DUSIB and weather feeds"]
+```
+
+### Optional multi-zone deployment
+
+The [CDK stack](infra/stack.cjs) defines the following alternative for deployments across two availability zones. It is separate from the live site.
 
 ```mermaid
 flowchart TB

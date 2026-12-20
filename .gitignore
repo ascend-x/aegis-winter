@@ -27,3 +27,10 @@ backend/locations.json
 infra/build/
 infra/cdk.out/
 infra/cdk.context.json
+
+# Single-host AWS release inputs
+runtime.env
+settings.env
+internal.env
+edge-secret
+release.tar.gz

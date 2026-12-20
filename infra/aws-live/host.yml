@@ -1,0 +1,108 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Aegis Winter single-host Delhi relief service
+Parameters:
+  Bucket: { Type: String }
+  Image: { Type: AWS::EC2::Image::Id }
+  Network: { Type: AWS::EC2::VPC::Id }
+  Subnet: { Type: AWS::EC2::Subnet::Id }
+Resources:
+  Operations:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: pk, AttributeType: S}]
+      KeySchema: [{AttributeName: pk, KeyType: HASH}]
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+  Worker:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns: ['arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore']
+      Policies:
+        - PolicyName: WinterOps
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [dynamodb:GetItem,dynamodb:PutItem]
+                Resource: !GetAtt Operations.Arn
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:aws:s3:::${Bucket}/build/*'
+  RoleProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref Worker]
+  EdgeOnly:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Public HTTP challenges and HTTPS
+      VpcId: !Ref Network
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+  Host:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: m7i-flex.large
+      ImageId: !Ref Image
+      IamInstanceProfile: !Ref RoleProfile
+      MetadataOptions:
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: {VolumeSize: 24, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          AssociatePublicIpAddress: true
+          SubnetId: !Ref Subnet
+          GroupSet: [!Ref EdgeOnly]
+      Tags:
+        - {Key: Name, Value: AegisWinter-Delhi}
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -eu
+          umask 077
+          install -d -m 700 /opt/aegis
+          cd /opt/aegis
+          echo '${Operations}' >table
+          echo '${Bucket}' >bucket
+          systemctl enable --now amazon-ssm-agent
+          dnf -y install docker openssl
+          systemctl enable --now docker
+          for i in {1..180}; do
+            if aws s3 cp s3://${Bucket}/build/release.tar.gz release.tar.gz --only-show-errors --region ap-south-1; then
+              touch downloaded
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
+  PublicAddress:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      InstanceId: !Ref Host
+      Tags:
+        - {Key: Name, Value: AegisWinter-Delhi}
+Outputs:
+  Address: {Value: !Ref PublicAddress}
+  Instance: {Value: !Ref Host}
+  Dns: {Value: !GetAtt Host.PrivateDnsName}
+  PublicDns: {Value: !GetAtt Host.PublicDnsName}
+  Table: {Value: !Ref Operations}
