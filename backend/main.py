@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import os
+import time
 import zlib
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -13,40 +14,107 @@ from typing import Literal
 
 import boto3
 import cedarpy
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+import httpx
+import redis
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
+from fastapi import (
+    FastAPI,
+    HTTPException,
+    Request,
+    Response,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
+from starlette.middleware.gzip import GZipMiddleware
 
-from . import auth, directory
+from . import auth, cluster, directory, observability
 from .advisors import MODEL, Ask, analyze
 from .conditions import conditions
 from .planner import city_batch, plan
 
-failed_refresh = False
+
+def restore_directory():
+    """Restore the last accepted public snapshot on a fresh cache or replacement host."""
+    raw = cluster.cache.get(cluster.snapshot)
+    if raw is None:
+        saved = table.get_item(Key={"pk": "Delhi#directory"}, ConsistentRead=True).get(
+            "Item"
+        )
+        raw = bytes(saved["body"]) if saved else pack(directory.local_snapshot())
+        cluster.cache.set(cluster.snapshot, raw, nx=True)
+        raw = cluster.cache.get(cluster.snapshot) or raw
+    return json.loads(zlib.decompress(raw))
+
+
+def bootstrap():
+    # A rolling restart can bring several application replicas up simultaneously.
+    with cluster.cache.lock(
+        cluster.prefix + "lock:bootstrap", timeout=90, blocking_timeout=75
+    ):
+        if not auth.production:
+            create_local_table()
+        restore_directory()
+        directory.shared = restore_directory
+        init(ensure_table=False)
+
+
+def refresh_once():
+    cache = cluster.cache
+    due = cluster.prefix + "refresh-delay"
+    if cache.exists(due):
+        return
+    with cluster.lease("directory", 150) as acquired:
+        if not acquired or cache.exists(due):
+            return
+        try:
+            data = directory.refresh()
+            raw = pack(data)
+            table.put_item(
+                Item={
+                    "pk": "Delhi#directory",
+                    "body": raw,
+                    "reported": data["dates"][data["last"]],
+                },
+                ConditionExpression="attribute_not_exists(pk) OR reported <= :night",
+                ExpressionAttributeValues={":night": data["dates"][data["last"]]},
+            )
+            cache.set(cluster.snapshot, raw)
+            reconcile(data)
+            cache.delete(cluster.prefix + "refresh-error")
+            cache.set(due, 1, ex=1800)
+        except Exception:
+            cache.set(cluster.prefix + "refresh-error", 1)
+            cache.set(due, 1, ex=120)
+            raise
 
 
 async def synchronize():
-    global failed_refresh
     while True:
         try:
-            data = await run_in_threadpool(directory.refresh)
-            await run_in_threadpool(reconcile, data)
-            failed_refresh = False
+            await run_in_threadpool(refresh_once)
         except Exception:
-            logging.exception("DUSIB refresh failed")
-            failed_refresh = True
-        await asyncio.sleep(1800)
+            logging.exception("DUSIB refresh deferred")
+        await asyncio.sleep(30)
 
 
 @asynccontextmanager
 async def lifespan(app):
-    init()
-    task = asyncio.create_task(synchronize())
+    await run_in_threadpool(bootstrap)
+    tasks = [
+        asyncio.create_task(synchronize()),
+        asyncio.create_task(cluster.listen(broadcast)),
+    ]
     try:
         yield
     finally:
-        task.cancel()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        directory.shared = None
 
 
 app = FastAPI(
@@ -57,45 +125,86 @@ app = FastAPI(
     openapi_url=None,
 )
 auth.install(app)
+app.add_middleware(GZipMiddleware, minimum_size=1200, compresslevel=4)
+observability.install(app)
 
 
 @app.get("/api/shelters")
 def shelters():
-    return dict(**directory.load(), refreshFailed=failed_refresh)
+    return dict(
+        **directory.load(),
+        refreshFailed=bool(cluster.cache.exists(cluster.prefix + "refresh-error")),
+    )
 
 
 listeners = set()
 
 
+async def broadcast(version):
+    for queue in tuple(listeners):
+        if queue.full():
+            queue.get_nowait()
+        queue.put_nowait(version)
+
+
 @app.websocket("/api/events")
 async def events(socket: WebSocket):
-    if not auth.identity(socket) or socket.headers.get("origin") != (
+    if socket.headers.get("origin") != (
         "https://" if auth.production else "http://"
-    ) + socket.headers.get("host", ""):
+    ) + socket.headers.get("host", "") or not await run_in_threadpool(
+        auth.identity, socket
+    ):
         await socket.close(code=1008)
         return
     await socket.accept()
-    listeners.add(socket)
+    queue = asyncio.Queue(maxsize=1)
+    listeners.add(queue)
+    incoming = asyncio.create_task(socket.receive_text())
+    pending = asyncio.create_task(queue.get())
     try:
         while True:
-            await socket.receive_text()
-    except WebSocketDisconnect:
+            done, _ = await asyncio.wait(
+                [incoming, pending], timeout=30, return_when=asyncio.FIRST_COMPLETED
+            )
+            if incoming in done:
+                incoming.result()
+                await socket.close(code=1008)
+                return
+            if not await run_in_threadpool(auth.identity, socket):
+                await socket.close(code=1008)
+                return
+            if pending in done:
+                await asyncio.wait_for(socket.send_text(pending.result()), 2)
+                pending = asyncio.create_task(queue.get())
+    except (WebSocketDisconnect, TimeoutError, redis.RedisError, OSError):
         pass
     finally:
-        listeners.discard(socket)
+        listeners.discard(queue)
+        incoming.cancel()
+        pending.cancel()
+        await asyncio.gather(incoming, pending, return_exceptions=True)
 
 
 policy = Path(__file__).with_name("access.cedar").read_text()
 endpoint = os.getenv("DYNAMO_ENDPOINT", "http://127.0.0.1:8100")
 if auth.production and not os.getenv("AEGIS_TABLE"):
     raise RuntimeError("Set AEGIS_TABLE")
+db_config = Config(
+    connect_timeout=2,
+    read_timeout=5,
+    max_pool_connections=48,
+    retries={"mode": "standard", "total_max_attempts": 3},
+)
 db = (
-    boto3.resource("dynamodb", region_name=os.getenv("AWS_REGION", "ap-south-1"))
+    boto3.resource(
+        "dynamodb", config=db_config, region_name=os.getenv("AWS_REGION", "ap-south-1")
+    )
     if auth.production
     else boto3.resource(
         "dynamodb",
         region_name="ap-south-1",
         endpoint_url=endpoint,
+        config=db_config,
         aws_access_key_id="local",
         aws_secret_access_key="local",
     )
@@ -211,8 +320,8 @@ def create_local_table():
     table.wait_until_exists(WaiterConfig={"Delay": 1})
 
 
-def init():
-    if not auth.production:
+def init(ensure_table=True):
+    if ensure_table and not auth.production:
         create_local_table()
     try:
         table.put_item(
@@ -284,6 +393,33 @@ def propose(s, sc):
     return result
 
 
+@app.get("/live")
+def live():
+    return {"status": "alive"}
+
+
+@app.get("/ready")
+def ready():
+    from .planner import ROUTER
+
+    try:
+        cluster.cache.ping()
+        read()
+        result = httpx.get(ROUTER + "/nearest/v1/driving/77.22,28.62", timeout=2)
+        if result.raise_for_status().json()["code"] != "Ok":
+            raise ValueError()
+    except (
+        httpx.HTTPError,
+        ValueError,
+        KeyError,
+        redis.RedisError,
+        BotoCoreError,
+        ClientError,
+    ):
+        raise HTTPException(503, "A dependency is not ready.")
+    return {"status": "ready"}
+
+
 @app.get("/health")
 def health():
     read()
@@ -308,6 +444,48 @@ def permissions(request: Request):
 
 
 @app.get("/api/state")
+def dashboard(request: Request):
+    # Only GETs may use a cached view. Writes always read DynamoDB consistently.
+    token = cluster.cache.get(cluster.generation) or b"initial"
+    key = (
+        cluster.prefix
+        + "view:"
+        + token.decode()
+        + ":"
+        + datetime.now(directory.IST).date().isoformat()
+    )
+    raw = cluster.cache.get(key)
+    if raw is None:
+        with cluster.lease(key, 30) as first:
+            if not first:
+                for _ in range(30):
+                    time.sleep(0.05)
+                    raw = cluster.cache.get(key)
+                    if raw is not None:
+                        break
+                if raw is None:
+                    raise HTTPException(
+                        503,
+                        "Updating routes. Retry shortly.",
+                        headers={"Retry-After": "2"},
+                    )
+            else:
+                raw = cluster.cache.get(key)
+                if raw is None:
+                    raw = json.dumps(
+                        state(), ensure_ascii=False, separators=(",", ":")
+                    ).encode()
+                    cluster.cache.set(key, raw, ex=4)
+                    observability.reads.labels("computed").inc()
+    etag = 'W/"' + hashlib.sha256(raw).hexdigest() + '"'
+    headers = {"ETag": etag}
+    if request.headers.get("if-none-match") == etag:
+        observability.reads.labels("unchanged").inc()
+        return Response(status_code=304, headers=headers)
+    observability.reads.labels("sent").inc()
+    return Response(raw, media_type="application/json", headers=headers)
+
+
 def state():
     s = read()
     return dict(
@@ -320,7 +498,8 @@ def state():
 
 
 @app.post("/api/simulate")
-def simulate(sc: Scenario):
+def simulate(sc: Scenario, request: Request):
+    cluster.rate_limit("simulate", request.state.operator["name"], 30)
     s = read()
     if s["active"]:
         raise HTTPException(409, "Complete or cancel the dispatch first.")
@@ -594,6 +773,7 @@ def persist(s, version, event=None):
         actions.append(append(dict(pk="Delhi#receipt#" + token, revision=s["version"])))
     try:
         table.meta.client.transact_write_items(TransactItems=actions)
+        cluster.notify(s["version"])
     except db.meta.client.exceptions.TransactionCanceledException as e:
         reasons = e.response.get("CancellationReasons", [])
         if len(reasons) > 2 and reasons[2].get("Code") == "ConditionalCheckFailed":
@@ -636,16 +816,7 @@ def reconcile(data):
 @app.post("/api/change")
 async def update(c: Change, request: Request):
     op = request.state.operator
-    result = await run_in_threadpool(commit, c, op["role"], op["name"])
-    await asyncio.gather(
-        *(
-            asyncio.wait_for(socket.send_text(str(result["version"])), 2)
-            for socket in list(listeners)
-            if auth.identity(socket)
-        ),
-        return_exceptions=True,
-    )
-    return result
+    return await run_in_threadpool(commit, c, op["role"], op["name"])
 
 
 def commit(c, role, operator):
@@ -694,12 +865,27 @@ def weather():
 
 
 @app.post("/api/ask")
-def ask(request: Ask):
-    return analyze(request, read(), propose)
+def ask(body: Ask, request: Request):
+    cluster.rate_limit("ask", request.state.operator["name"], 12)
+    with cluster.inference_slot() as acquired:
+        if not acquired:
+            raise HTTPException(429, "The local model is busy. Retry shortly.")
+        return analyze(body, read(), propose)
+
+
+def briefing_data(plan):
+    # Exclude request references, depot coordinates, operators and receipt data.
+    return [
+        {k: site[k] for k in ("code", "need", "allocated", "vulnerable", "blocked")}
+        for site in sorted(
+            plan["sites"], key=lambda x: x["need"] - x["allocated"], reverse=True
+        )[:15]
+    ]
 
 
 @app.post("/api/brief")
-def brief():
+def brief(request: Request):
+    cluster.rate_limit("brief", request.state.operator["name"], 4)
     model = os.getenv("BEDROCK_MODEL")
     if not model:
         raise HTTPException(503, "Bedrock is disabled.")
@@ -733,13 +919,7 @@ def brief():
     graph.set_entry_point("auditor")
     graph.add_edge("auditor", "briefing")
     try:
-        result = graph.build()(
-            json.dumps(
-                sorted(
-                    p["sites"], key=lambda x: x["need"] - x["allocated"], reverse=True
-                )[:15]
-            )
-        )
+        result = graph.build()(json.dumps(briefing_data(p)))
         return dict(text=str(result.results["briefing"].result))
     except Exception:
         raise HTTPException(

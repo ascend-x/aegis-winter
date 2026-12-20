@@ -13,7 +13,9 @@ Environment=AEGIS_ENV=production
 Environment=AEGIS_DATA=/var/lib/aegis
 Environment=PYTHONDONTWRITEBYTECODE=1
 StateDirectory=aegis
-ExecStart=/usr/bin/env /opt/aegis/.venv/bin/uvicorn backend.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips=127.0.0.1 --limit-concurrency 100
+RuntimeDirectory=aegis
+Environment=PROMETHEUS_MULTIPROC_DIR=/run/aegis
+ExecStart=/usr/bin/env /opt/aegis/.venv/bin/uvicorn backend.main:app --workers 2 --timeout-graceful-shutdown 10 --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips=127.0.0.1 --limit-concurrency 100
 Restart=on-failure
 RestartSec=5s
 NoNewPrivileges=yes

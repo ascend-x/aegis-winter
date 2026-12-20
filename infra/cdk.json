@@ -1,0 +1,4 @@
+{
+  "app": "node stack.cjs",
+  "context": { "@aws-cdk/aws-ecs:removeDefaultDeploymentAlarm": true }
+}

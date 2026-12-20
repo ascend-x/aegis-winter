@@ -18,4 +18,12 @@ fi
 if [[ "${AEGIS_ENV:-local}" == local && -z "${AEGIS_ROUTER:-}" ]]; then
   ./setup-routing.sh
 fi
-exec .venv/bin/uvicorn backend.main:app --host 127.0.0.1 --port "${PORT:-8000}"
+if [[ "${AEGIS_ENV:-local}" == local ]]; then
+  if [[ -z "${AEGIS_VALKEY_URL:-}" ]]; then ./setup-cache.sh; fi
+  .venv/bin/python -c 'from backend.auth import keys; keys()'
+fi
+if [[ -n "${AEGIS_METRICS_TOKEN:-}" && -z "${PROMETHEUS_MULTIPROC_DIR:-}" ]]; then
+  PROMETHEUS_MULTIPROC_DIR="$(mktemp -d)"
+  export PROMETHEUS_MULTIPROC_DIR
+fi
+exec .venv/bin/uvicorn backend.main:app --workers "${AEGIS_WORKERS:-2}" --timeout-graceful-shutdown 10 --host 127.0.0.1 --port "${PORT:-8000}"

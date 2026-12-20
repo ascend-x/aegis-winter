@@ -1,6 +1,6 @@
 # Aegis Winter
 
-A Delhi night shelter directory and a restricted winter relief workspace. The public view opens at [127.0.0.1:8000](http://127.0.0.1:8000). The [deployment guide](deploy/README.md) covers the single-host production profile and launch checks.
+A Delhi night shelter directory and a restricted winter relief workspace. The public view opens at [127.0.0.1:8000](http://127.0.0.1:8000). The [deployment guide](deploy/README.md) covers self-managed deployment. The [AWS CDK guide](infra/README.md) includes a two-zone Fargate architecture, cost considerations and launch checks.
 
 [Hackathon write-up](submission/WRITEUP.md) · [Attribution](submission/CREDITS.md)
 
@@ -42,7 +42,7 @@ npm run build
 npm start
 ```
 
-The initial data setup requires DUSIB access and can take several minutes. It retrieves the census and caches coordinates serially. Public datasets are excluded from Git. The startup script runs DynamoDB Local on loopback port 8100 with the Docker volume aegis-winter-data. It runs setup-routing.sh to build the Delhi OSRM driving graph from [OSM France extracts](https://download.openstreetmap.fr/extracts/asia/india/) on first use, then reuses it on port 5011. Road data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright). Stop Uvicorn with Ctrl+C and stop the local services with `docker stop aegis-winter-database aegis-delhi-routing`.
+The initial data setup requires DUSIB access and can take several minutes. It retrieves the census and caches coordinates serially. Public datasets are excluded from Git. The startup script starts two API workers by default. Set AEGIS_WORKERS to tune local concurrency. Valkey runs on loopback port 6386 and coordinates sessions, refreshes, throttling and notifications across workers. The startup script runs DynamoDB Local on loopback port 8100 with the Docker volume aegis-winter-data. It runs setup-routing.sh to build the Delhi OSRM driving graph from [OSM France extracts](https://download.openstreetmap.fr/extracts/asia/india/) on first use, then reuses it on port 5011. Road data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright). Stop Uvicorn with Ctrl+C and stop the local services with `docker stop aegis-winter-database aegis-delhi-routing aegis-winter-valkey`.
 
 ## Workflows
 
@@ -57,4 +57,9 @@ The initial data setup requires DUSIB access and can take several minutes. It re
 
 ## Checks
 
-With local DynamoDB and Delhi OSRM running, use `npm test` for planner, data, access, concurrency and TypeScript tests. Use `TEST_LOCAL_AI=1 tests/browser.sh` with Google Chrome installed for the end-to-end workflow. The script starts its own server and disposable table on port 8001. Omit TEST_LOCAL_AI to skip inference.
+With local DynamoDB, Valkey and Delhi OSRM running, use `npm test` for planner, data, access, concurrency and TypeScript tests. Use `TEST_LOCAL_AI=1 tests/browser.sh` with Google Chrome installed for the end-to-end workflow. The script starts its own server and disposable table on port 8001. Omit TEST_LOCAL_AI to skip inference.
+
+
+Run `PYTHONPATH=. .venv/bin/python tests/replicas.py` to start two disposable servers against a new local table. The test signs in on one, receives a WebSocket event on the other, races two inventory writes, checks 400 conditional reads, stops a server and verifies session revocation. Its reported throughput applies only to cached, unchanged dashboard checks.
+
+Dashboard reads share a four-second cache and use ETags. Changes invalidate the cached view before publishing a revision. All approvals and inventory changes still use consistent DynamoDB reads. The local setup binds Valkey to loopback for a trusted development machine. Use the authenticated TLS profile for shared deployments.

@@ -24,3 +24,6 @@ app/night.css
 app/mountain.tsx
 backend/shelters.json
 backend/locations.json
+infra/build/
+infra/cdk.out/
+infra/cdk.context.json

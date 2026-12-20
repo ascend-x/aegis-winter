@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from lxml import html
 
+shared = None
 SOURCE = "https://www.delhishelterboard.in/occupancy-report/"
 DISTRICTS = "https://delhishelterboard.in/occupancy-report/index-ag2.php"
 BUNDLED = Path(__file__).with_name("shelters.json")
@@ -95,7 +96,7 @@ def refresh():
             client.get(SOURCE).raise_for_status().content,
             client.get(DISTRICTS).raise_for_status().content,
         )
-    if LOCATION.exists():
+    if LOCATION.exists() or shared is not None:
         old = load()
         if data["dates"][data["last"]] < old["dates"][old["last"]] or len(
             data["records"]
@@ -109,6 +110,10 @@ def refresh():
 
 
 def load():
+    return shared() if shared else local_snapshot()
+
+
+def local_snapshot():
     return json.loads((LOCATION if LOCATION.exists() else BUNDLED).read_text())
 
 

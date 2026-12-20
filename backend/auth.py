@@ -1,16 +1,18 @@
-"""Operator sessions for a single-worker deployment behind TLS."""
+"""Shared eight-hour sessions, scoped to the campaign and operator configuration."""
 
+import hashlib
 import json
 import os
 import secrets
-import time
-from collections import deque
 from pathlib import Path
 
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from . import cluster
 
 if os.getenv("AEGIS_ENV", "local") not in ("local", "production"):
     raise RuntimeError("Unknown AEGIS_ENV")
@@ -18,8 +20,7 @@ production = os.getenv("AEGIS_ENV", "local") == "production"
 host = os.getenv("AEGIS_HOST", "")
 keyfile = Path.home() / ".config" / "aegis-winter" / "coordinator.key"
 cookie = "__Host-aegis" if production else "aegis"
-sessions = {}
-attempts = deque()
+operators = {}
 
 
 def keys():
@@ -57,15 +58,26 @@ def keys():
     return operators
 
 
+def session_key(token):
+    return cluster.prefix + "session:" + hashlib.sha256(token.encode()).hexdigest()
+
+
 def identity(connection):
-    key = connection.cookies.get(cookie)
-    if not key:
+    token = connection.cookies.get(cookie)
+    if not token or len(token) > 128:
         return None
-    session = sessions.get(key)
-    if session and session["expires"] > time.monotonic():
-        return session
-    sessions.pop(key, None)
-    return None
+    raw = cluster.cache.get(session_key(token))
+    if not raw:
+        return None
+    op = json.loads(raw)
+    user = operators.get(op["name"])
+    if not user or not secrets.compare_digest(op["config"], fingerprint(user)):
+        return None
+    return {"name": op["name"], "role": user["role"]}
+
+
+def fingerprint(user):
+    return hashlib.sha256(json.dumps(user, sort_keys=True).encode()).hexdigest()
 
 
 class Login(BaseModel):
@@ -75,6 +87,7 @@ class Login(BaseModel):
 def install(app):
     if production and not host:
         raise RuntimeError("Set AEGIS_HOST")
+    global operators
     operators = keys()
     app.add_middleware(
         TrustedHostMiddleware,
@@ -97,7 +110,13 @@ def install(app):
                 != "application/json"
             ):
                 return JSONResponse({"detail": "JSON required"}, 415)
-        request.state.operator = identity(request)
+        request.state.operator = None
+        if path.startswith("/api/") and path not in {
+            "/api/login",
+            "/api/shelters",
+            "/api/conditions",
+        }:
+            request.state.operator = await run_in_threadpool(identity, request)
         if (
             path.startswith("/api/")
             and path
@@ -123,19 +142,18 @@ def install(app):
         return dict(role=op["role"], name=op["name"]) if op else {}
 
     @app.post("/api/login")
-    async def login(body: Login, response: Response):
-        now = time.monotonic()
-        while attempts and attempts[0] < now - 60:
-            attempts.popleft()
-        if len(attempts) >= 20:
-            raise HTTPException(429, "Too many attempts. Try again in one minute.")
+    def login(body: Login, response: Response, request: Request):
+        cluster.rate_limit(
+            "login", request.client.host if request.client else "unknown", 20
+        )
         for name, user in operators.items():
             if secrets.compare_digest(user["key"].encode(), body.key.strip().encode()):
-                for old in list(sessions):
-                    if sessions[old]["expires"] <= now:
-                        del sessions[old]
                 sid = secrets.token_urlsafe(36)
-                sessions[sid] = dict(role=user["role"], name=name, expires=now + 28800)
+                cluster.cache.set(
+                    session_key(sid),
+                    json.dumps(dict(name=name, config=fingerprint(user))),
+                    ex=28800,
+                )
                 response.set_cookie(
                     cookie,
                     sid,
@@ -145,12 +163,11 @@ def install(app):
                     secure=production,
                 )
                 return dict(role=user["role"], name=name)
-        attempts.append(now)
         raise HTTPException(401, "Invalid access key.")
 
     @app.post("/api/logout")
-    async def logout(request: Request, response: Response):
-        sessions.pop(request.cookies.get(cookie), None)
+    def logout(request: Request, response: Response):
+        cluster.cache.delete(session_key(request.cookies[cookie]))
         response.delete_cookie(
             cookie, secure=production, httponly=True, samesite="strict"
         )

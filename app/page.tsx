@@ -326,10 +326,41 @@ function Operations({
     lost(false);
   }
   useEffect(() => {
-    const refresh = () =>
-      api("state")
-        .then(accept)
-        .catch(() => lost(true));
+    let tag = "",
+      running = false,
+      pending = false;
+    async function refresh() {
+      if (running) {
+        pending = true;
+        return;
+      }
+      running = true;
+      try {
+        const response = await fetch("/api/state", {
+          headers: tag ? { "If-None-Match": tag } : {},
+        });
+        if (response.status === 401) {
+          window.location.reload();
+          return;
+        }
+        if (response.status === 304) {
+          lost(false);
+          return;
+        }
+        if (!response.ok) throw Error("Refresh failed");
+        const next = await response.json();
+        tag = response.headers.get("ETag") || "";
+        accept(next);
+      } catch {
+        lost(true);
+      } finally {
+        running = false;
+        if (pending && !stopped) {
+          pending = false;
+          void refresh();
+        }
+      }
+    }
     refresh();
     let socket: WebSocket,
       retry: number,
@@ -340,9 +371,11 @@ function Operations({
           location.host +
           "/api/events",
       );
+      socket.onopen = refresh;
       socket.onmessage = refresh;
       socket.onclose = () => {
-        if (!stopped) retry = window.setTimeout(connect, 3000);
+        if (!stopped)
+          retry = window.setTimeout(connect, 2000 + Math.random() * 3000);
       };
     }
     connect();
