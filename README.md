@@ -1,38 +1,148 @@
 # Aegis Winter
 
-A Delhi night shelter directory and a restricted winter relief workspace. The public view opens at [127.0.0.1:8000](http://127.0.0.1:8000). The [deployment guide](deploy/README.md) covers self-managed deployment. The [AWS CDK guide](infra/README.md) includes a two-zone Fargate architecture, cost considerations and launch checks.
+**Blanket allocation and delivery planning for Delhi’s night shelters.**
 
-[Hackathon write-up](submission/WRITEUP.md) · [Attribution](submission/CREDITS.md)
+A relief team has 200 donated blankets and four vans. One van breaks down, two volunteers claim the same pickup, and a shelter calls to say it has enough supplies. Aegis Winter lets the coordinator test the breakdown, assign a single owner to each pickup and account for every returned blanket.
 
-## Try the hardest case
+[Quick start](#quick-start) · [Architecture](#architecture) · [Try the dispatch scenario](#try-the-dispatch-scenario) · [AWS deployment](#aws-deployment) · [Tests](#verification) · [Winter Hacks write-up](submission/WRITEUP.md)
 
-Two volunteers want the same pickup. One shelter calls to reduce its request while the vehicle is en route.
+![Aegis Winter dispatch screen with Delhi shelter locations, vehicle routes, inventory and a shelter review queue](docs/dispatch.jpg)
 
-1. In a fresh local campaign, sign in with the coordinator key. Add the depot, available vehicles and a verified receipt in Inventory. Select a shelter in Dispatch and record the number of additional blankets it requests and a field reference. Review the route and approve.
-2. Open another browser profile with the volunteer key. Settings shows the live AWS Cedar policy decisions. Under Manage dispatch, choose Claim pickup and confirm. A conflicting revision or an existing claim prevents a second assignment. Only the owner can record a delivery.
-3. As coordinator, revise the remaining request for a pending stop to zero. The outstanding stock stays reserved. An individual handover at that stop and bulk delivery including it are both blocked. Other stops can proceed individually.
-4. After physical return, release the remaining loads. The next plan accounts for completed handovers. Releasing only the pickup instead leaves the route reserved for reassignment.
+*Local test campaign with example vehicles, inventory and field reports. The directory uses public [Delhi Urban Shelter Improvement Board records](https://www.delhishelterboard.in/occupancy-report/).*
 
-Run this scenario in an isolated table with `TEST_LOCAL_AI=1 tests/browser.sh`. The test uses fictional inputs for inventory and operational actions. The separate concurrency test races two distinct volunteers against the same revision.
+## What the planner can see
 
-## Data coverage
+| Development snapshot | What it means |
+| --- | --- |
+| **383** shelter records | The planner evaluated the full directory by NS code. |
+| **183** published coordinate pairs | These passed the Delhi-area coordinate checks. Operators can correct entrance pins. |
+| **155** sites with a usable pin and recent census | These passed the initial data checks. Road access, demand, fleet capacity and stock determine actual stops. |
 
-The directory reads the [DUSIB occupancy report](https://www.delhishelterboard.in/occupancy-report/) and joins the [district list](https://delhishelterboard.in/occupancy-report/index-ag2.php) by NS code. The development snapshot contained 383 shelter rows. It excludes the contact tables and facilities listed only in the district report.
+Counts change as reports arrive. The review queue explains why a site was held. A missing census is different from a reported zero.
 
-- The dashboard counts residents only for the latest night with at least one reported count. It displays the reporting denominator. The directory shows each site's most recent reading in the seven-night window. Zero and missing values are distinct. Each row opens its history and the official detail page.
-- Capacity comes from the occupancy report. A missing or zero capacity has no utilization bar. Capacity does not indicate beds available now. Missing district joins are labeled Unlisted.
-- The server checks both reports at startup and every 30 minutes. It rejects unexpected windows, duplicate codes, large drops in coverage and older data. It retains a local snapshot and shows a warning if refresh fails. Reports are published periodically. They are not live bed sensors.
-- All 383 records enter the planner. The development coordinate sync found usable Delhi-area latitude and longitude pairs on 183 DUSIB detail pages. Verify entrance locations before dispatch. To retry missing locations on the build host run `.venv/bin/python -m backend.locations --retry-missing`, review backend/locations.json and restart. Operator pins take precedence.
-- Operators can supply a newer census under Dispatch. A newer DUSIB night supersedes that override. A missing count, count older than two calendar days in India, missing location, unreachable road or road snap over 500 m holds the affected shelter for review. Vulnerability is unreported until entered by an operator.
-- Weather and air quality use Open-Meteo estimates with a five-minute cache. The chart covers the next 24 hours. The planning temperature is a separate input. The proposed demand formula assumes one blanket per person and 5% extra per degree below 6°C. This is a policy assumption requiring field validation. Occupancy does not establish an actual blanket request.
+## Architecture
 
-## Run the local workspace
+The same application runs locally and in the AWS deployment profile. The local stack uses two API workers, DynamoDB Local, Valkey and a private OSRM road router. No AWS account is required to run it.
 
-After setup, use `npm start` to restart the server after stopping any previous instance. On first local startup a random operator key is written to `~/.config/aegis-winter/coordinator.key` and a separate volunteer key to `~/.config/aegis-winter/volunteer.key` with owner-only access. Open that file locally and enter the key under Sign in. Keep it out of version control, screenshots and chat.
+```mermaid
+flowchart TB
+    web["Next.js and Leaflet<br/>Directory and operator dashboard"]
+    api["FastAPI workers<br/>HTTP and WebSocket"]
+    reports["DUSIB<br/>Shelters and census"]
+    weather["Open-Meteo<br/>Weather and air quality"]
+    ai["Qwen via llama.cpp<br/>Scenario interpretation"]
+    planner["Allocation planner<br/>Demand and capacity"]
+    roads["OSRM and OR-Tools<br/>Road times and stop order"]
+    policy["Cedar policies<br/>Role permissions"]
+    db[("DynamoDB<br/>Inventory, claims and audit")]
+    cache[("Valkey<br/>Sessions, cache and events")]
 
-On a fresh Linux machine use Node 24, Python 3.12, Docker, Bash and curl.
+    web <-->|Requests and live updates| api
+    reports --> api
+    weather --> api
+    api <-->|Ask Aegis| ai
+    api <-->|Preview| planner
+    planner <--> roads
+    api -->|Check changes| policy
+    api -->|Conditional transaction| db
+    api <--> cache
 
-```sh
+    classDef core fill:#1554be,color:#fff,stroke:#123e88
+    classDef data fill:#dff7ef,color:#104b3f,stroke:#229579
+    class api,planner core
+    class db,cache data
+```
+
+### From a question to a route
+
+1. **Interpret the question.** Ask Aegis accepts a question such as “What if vehicle 2 breaks down during a cold wave?” [Qwen](backend/advisors.py) selects scenario parameters and explains the computed result. It cannot approve a dispatch.
+2. **Estimate demand.** A field request takes precedence over the occupancy estimate. The default estimate uses one blanket per person plus 5% per degree below 6°C. This assumption needs field validation. Deliveries already recorded count toward the campaign target.
+3. **Allocate stock.** The [planner](backend/planner.py) gives each eligible shelter one blanket when possible, then distributes the remainder according to unmet demand and priority. The available stock and vehicle capacities cap the plan.
+4. **Sequence stops.** A geographic sweep groups nearby stops. OSRM supplies directed driving times and OR-Tools orders each vehicle’s stops. Arrival estimates include five minutes at each earlier stop. Live traffic and the return leg are excluded.
+5. **Reserve after review.** A coordinator approves the exact plan reviewed. The [API](backend/main.py) checks the plan signature and inventory revision before committing the reservation and audit record together.
+
+## Try the dispatch scenario
+
+Use a disposable campaign for practice. The [browser test](tests/browser.cjs) automates the workflow on a separate table.
+
+| Step | Action | Expected result |
+| --- | --- | --- |
+| Receive | In **Inventory**, register four vans with capacity 60 each and record a receipt for 200 blankets. | Available stock is 200. |
+| Simulate | In **Ask Aegis**, take one van offline and open the scenario in **Digital Twin**. | Transport capacity falls to 180. Inventory stays at 200. |
+| Reserve | Return to the four-van plan, review the route manifest and approve it. | Stock moves from available to reserved, limited by eligible demand. |
+| Claim | In a separate browser profile, sign in as a volunteer and claim a vehicle under **Manage dispatch**. | A second volunteer cannot claim the same pickup. |
+| Revise | Record one delivery. As coordinator, set the request for a different pending stop to zero. | That stop goes on hold. Other stops can proceed individually. |
+| Reconcile | Confirm the remaining goods have returned to the depot and release pending loads. | The completed delivery stays recorded. Only undelivered stock becomes available again. |
+
+### What happens when two volunteers claim the same pickup?
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor A as Volunteer A
+    actor B as Volunteer B
+    participant API as FastAPI and Cedar
+    participant DB as DynamoDB
+    participant V as Valkey
+    Note over A,B: Both see Van 1 available at revision 7
+    A->>API: Claim Van 1 at revision 7
+    B->>API: Claim Van 1 at revision 7
+    API->>API: Check role and pickup eligibility
+    API->>DB: Write owner and audit event if revision is 7
+    DB-->>API: Commit revision 8
+    API->>V: Invalidate cached view and publish revision 8
+    API-->>A: Claim confirmed
+    API->>DB: Attempt competing write at revision 7
+    DB-->>API: Revision conflict
+    API-->>B: HTTP 409, refresh the manifest
+    Note over A,B: Only the claimant can record a handover
+```
+
+This is one possible ordering. Either volunteer can win. The [concurrency test](tests/test_dispatch.py) verifies that exactly one succeeds. A **pickup release** frees the assignment for another volunteer while keeping the goods reserved. A **reservation release** returns undelivered stock to inventory.
+
+## AWS deployment
+
+The [CDK stack](infra/stack.cjs) defines an optional deployment across two availability zones. The diagram describes the provisionable infrastructure. The published project was tested locally.
+
+```mermaid
+flowchart TB
+    user["Browser"] -->|HTTPS and WebSocket| edge["Application Load Balancer"]
+    waf["AWS WAF"] -.-> edge
+    subgraph private["Private subnets in two availability zones"]
+        tasks["ECS Fargate<br/>2 to 12 tasks"]
+        router["OSRM sidecar<br/>One per task"]
+        valkey[("ElastiCache for Valkey<br/>Shared sessions and events")]
+        tasks <--> router
+        tasks <--> valkey
+    end
+    edge --> tasks
+    secrets["Secrets Manager"] --> tasks
+    tasks -.->|Optional briefing| ai["Strands and Amazon Bedrock"]
+    tasks --> db[("DynamoDB<br/>Campaign and audit events")]
+    db -->|Stream of audit inserts| fn["AWS Lambda"]
+    fn -->|Create once per revision| s3[("Private versioned S3 archive")]
+    fn -->|Retry exhausted| queue["SQS failure queue"]
+    tasks --> cw["CloudWatch"]
+    queue --> cw
+    cw --> sns["SNS alerts"]
+
+    classDef service fill:#1554be,color:#fff,stroke:#123e88
+    classDef store fill:#dff7ef,color:#104b3f,stroke:#229579
+    class tasks,fn service
+    class db,s3,valkey store
+```
+
+**Scaling boundary.** API workers share sessions, refresh locks and notifications. The dashboard uses a four-second cache, ETags and polling to recover missed WebSocket updates. Each campaign manages one depot and serializes inventory writes through a single DynamoDB revision. Adding workers increases read capacity while concurrent writes can still conflict.
+
+**Cost and deployment.** The AWS profile incurs recurring costs even when idle. Review the [AWS deployment guide](infra/README.md) for prerequisites, image builds, secrets, alarms and recovery. A [self-managed deployment](deploy/README.md) is also available.
+
+## Quick start
+
+Use Linux with Node.js 24, Python 3.12, Docker, Bash and curl. Allow several minutes for the first run to fetch public records, model weights and the Delhi driving graph.
+
+```bash
+git clone https://github.com/ascend-x/aegis-winter.git
+cd aegis-winter
 python3.12 -m venv .venv
 .venv/bin/python -m pip install --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu --only-binary llama-cpp-python -r requirements.txt
 ./setup-data.sh
@@ -42,24 +152,60 @@ npm run build
 npm start
 ```
 
-The initial data setup requires DUSIB access and can take several minutes. It retrieves the census and caches coordinates serially. Public datasets are excluded from Git. The startup script starts two API workers by default. Set AEGIS_WORKERS to tune local concurrency. Valkey runs on loopback port 6386 and coordinates sessions, refreshes, throttling and notifications across workers. The startup script runs DynamoDB Local on loopback port 8100 with the Docker volume aegis-winter-data. It runs setup-routing.sh to build the Delhi OSRM driving graph from [OSM France extracts](https://download.openstreetmap.fr/extracts/asia/india/) on first use, then reuses it on port 5011. Road data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright). Stop Uvicorn with Ctrl+C and stop the local services with `docker stop aegis-winter-database aegis-delhi-routing aegis-winter-valkey`.
+Open [127.0.0.1:8000](http://127.0.0.1:8000). Anyone can browse **Night shelters**. To manage a campaign, choose **Sign in** and use the appropriate key created on first startup.
 
-## Workflows
+| Role | Local key file | What the role can do |
+| --- | --- | --- |
+| Coordinator | `~/.config/aegis-winter/coordinator.key` | Set up the depot, manage vehicles, verify requests, adjust stock and approve dispatches |
+| Volunteer | `~/.config/aegis-winter/volunteer.key` | Receive donations, claim or release a pickup and record handovers for a claimed route |
 
-- Click Night shelters to search, filter by district and reporting status, open a seven-night record, or export the filtered set.
-- Sign in and open Inventory. Set the depot name and pin, register each vehicle with its blanket capacity and service status, then count available blankets or record a receipt. A new campaign starts with zero stock and an empty fleet. Count only unreserved stock. Receipts, withdrawals, counts and handovers require unique references across the campaign.
-- In Dispatch, filter the shelter queue and resolve missing locations and census reports individually or with Import CSV. The templates use code,lat,lng and code,people,vulnerable. Import only verified current counts. Each upload timestamps the entries at submission. Never include names or phone numbers.
-- Preview scenarios, filter the map by vehicle and check each stop against field requests. Review and approve to reserve inventory and freeze the plan. Simulation alone makes no changes. While reserved, depot, fleet, census and pin edits are locked. Coordinators can revise requests during delivery. A recorded request supersedes the temperature estimate for the campaign until revised. Census and location checks still apply. Record handovers for individual stops or all remaining stops on a vehicle. Release only after accounting for undelivered goods at the depot.
-- Ask Aegis runs two passes of [Qwen2.5 1.5B Instruct](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF) locally. One selects a constrained scenario and analysis focus. OR-Tools computes assignments and recovery options. The other interprets the evidence. A numeric filter catches some unsupported claims. Always inspect the chosen scenario and solver results. No model can approve a dispatch. Optional Bedrock summaries send shelter statistics to AWS on request and may incur charges.
-- Weighted allocation covers one unit per eligible shelter when possible, then distributes remaining stock by demand and priority. A geographic sweep partitions loads by available capacity. OR-Tools sequences stops using directed OSRM driving times. The open tours are heuristic. Minutes from departure include five minutes at each earlier stop and exclude live traffic and return legs. Check vehicle access and driver hours separately.
-- Cedar authorizes changes. DynamoDB writes the state and an event together with a revision check. Stale submissions return HTTP 409. The visible activity log retains 150 events. Separate event items preserve the longer history. WebSockets notify signed-in clients and polling reconciles changes.
-- A receipt is an operator record. Verify physical handovers independently. Delivered totals are cumulative. Use a dedicated table per campaign. Close any legacy dispatch before upgrading. The migration preserves stock, history and counts by NS code. Enter the real depot and fleet after migration.
+Keep keys private. Use separate browser profiles to try both roles. The [Cedar policy](backend/access.cedar) controls allowed actions. The API also checks ownership, inventory revisions and receipt references.
 
-## Checks
+<details>
+<summary>Local services, persistence and shutdown</summary>
 
-With local DynamoDB, Valkey and Delhi OSRM running, use `npm test` for planner, data, access, concurrency and TypeScript tests. Use `TEST_LOCAL_AI=1 tests/browser.sh` with Google Chrome installed for the end-to-end workflow. The script starts its own server and disposable table on port 8001. Omit TEST_LOCAL_AI to skip inference.
+The API starts two workers by default. Set `AEGIS_WORKERS` to adjust the count. The local services bind to loopback on ports 8100 for DynamoDB Local, 6386 for Valkey and 5011 for OSRM. The `aegis-winter-data` Docker volume preserves inventory between runs. A fresh campaign begins with no stock, depot or vehicles.
 
+Stop Uvicorn with Ctrl+C, then stop the dependencies.
 
-Run `PYTHONPATH=. .venv/bin/python tests/replicas.py` to start two disposable servers against a new local table. The test signs in on one, receives a WebSocket event on the other, races two inventory writes, checks 400 conditional reads, stops a server and verifies session revocation. Its reported throughput applies only to cached, unchanged dashboard checks.
+```bash
+docker stop aegis-winter-database aegis-delhi-routing aegis-winter-valkey
+```
 
-Dashboard reads share a four-second cache and use ETags. Changes invalidate the cached view before publishing a revision. All approvals and inventory changes still use consistent DynamoDB reads. The local setup binds Valkey to loopback for a trusted development machine. Use the authenticated TLS profile for shared deployments.
+Restart with `npm start`. Use a dedicated table for each campaign. Close any legacy dispatch before upgrading. The migration preserves stock, history and counts by NS code. Enter the depot and fleet after migration.
+
+</details>
+
+## Data and field checks
+
+| Input | How Aegis uses it |
+| --- | --- |
+| [Occupancy](https://www.delhishelterboard.in/occupancy-report/) and [districts](https://delhishelterboard.in/occupancy-report/index-ag2.php) | Join by NS code, exclude contact tables and check every 30 minutes. The dashboard shows the latest reported night and reporting denominator. Each shelter shows its latest reading in a seven-night window. |
+| Operator census | A newer published night supersedes an operator count. Missing counts and readings older than two calendar days in India hold a site for review. Vulnerability remains unknown until reported. |
+| Entrance pins | Operator corrections take precedence. Missing coordinates, unreachable roads or a road match more than 500 m away prevent assignment. Verify entrances before sending a vehicle. |
+| Weather and air quality | Open-Meteo estimates refresh on a five-minute cache. The chart covers 24 hours. The coordinator chooses the planning temperature. |
+| Receipts | Use a unique reference for each movement or delivery. Count only unreserved stock. Confirm physical handovers independently. |
+
+In **Dispatch → Import CSV**, choose `code,lat,lng` for pins or `code,people,vulnerable` for a current census. Upload verified counts only, without names or phone numbers. Census imports use submission time. To retry missing public pins, run `.venv/bin/python -m backend.locations --retry-missing`, review `backend/locations.json` and restart.
+
+> [!IMPORTANT]
+> Published capacity cannot establish current bed availability. Confirm shelter requests, entrance access, driver hours and return journeys with the field team.
+
+## Verification
+
+Start the local dependencies first. Browser and replica tests use disposable tables.
+
+| Command | Checks |
+| --- | --- |
+| `npm test` | Python tests for allocation, access, concurrent claims, receipts and audit handling, followed by TypeScript checks |
+| `TEST_LOCAL_AI=1 tests/browser.sh` | Chrome workflow from sign-in through simulation, delivery, a changed request and stock reconciliation on port 8001 |
+| `PYTHONPATH=. .venv/bin/python tests/replicas.py` | Two servers, shared sessions, cross-worker WebSockets, competing writes, 400 conditional reads and failover |
+| `npm ci --prefix infra && ./infra/prepare.sh && npm test --prefix infra` | CDK assertions for scaling, private networking, encryption and archive recovery |
+
+The replica test measures cached, unchanged dashboard reads. It does not measure route computation or inventory write throughput. See [container and infrastructure validation](infra/README.md#validate-locally) for the separate image checks.
+
+## Source and credits
+
+Start with the [dashboard](app/page.tsx), [planner](backend/planner.py), [dispatch API](backend/main.py) or [AWS stack](infra/stack.cjs). The [submission write-up](submission/WRITEUP.md) includes the AI coding disclosure.
+
+Map and road data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), via [OSM France](https://download.openstreetmap.fr/extracts/asia/india/). Weather by [Open-Meteo](https://open-meteo.com/). See [full credits and licensing notes](submission/CREDITS.md).
