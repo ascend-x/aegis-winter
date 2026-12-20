@@ -1,0 +1,31 @@
+[Unit]
+Description=Aegis Winter relief operations
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=aegis
+Group=aegis
+WorkingDirectory=/opt/aegis
+EnvironmentFile=/etc/aegis/production.env
+Environment=AEGIS_ENV=production
+Environment=AEGIS_DATA=/var/lib/aegis
+Environment=PYTHONDONTWRITEBYTECODE=1
+StateDirectory=aegis
+ExecStart=/usr/bin/env /opt/aegis/.venv/bin/uvicorn backend.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips=127.0.0.1 --limit-concurrency 100
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
