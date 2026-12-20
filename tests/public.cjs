@@ -6,7 +6,7 @@ async function checkDirectory() {
   const browser = await chromium.launch({ channel: "chrome" });
   try {
     const page = await browser.newPage({
-      baseURL: process.env.AEGIS_PUBLIC_URL || "https://13.205.224.71/",
+      baseURL: process.env.AEGIS_PUBLIC_URL || "https://aegis.ascend-x.dev/",
     });
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));

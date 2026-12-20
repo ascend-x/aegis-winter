@@ -4,7 +4,7 @@
 
 A relief team has 200 donated blankets and four vans. One van breaks down, two volunteers claim the same pickup, and a shelter calls to say it has enough supplies. Aegis Winter lets the coordinator test the breakdown, assign a single owner to each pickup and account for every returned blanket.
 
-**[Open the live Delhi shelter directory](https://13.205.224.71/)** · [Service health](https://13.205.224.71/ready)
+**[Open the live Delhi shelter directory](https://aegis.ascend-x.dev/)** · [Service health](https://aegis.ascend-x.dev/ready)
 
 **Try it without an account.** Search for `NS 002`, open the shelter and compare its listed capacity with the nightly counts. Clear the search, filter by district and export a CSV. Dispatch requires a private operator key. The [local setup](#quick-start) creates both roles for an independent campaign.
 
@@ -123,7 +123,7 @@ This is one possible ordering. Either volunteer can win. The [concurrency test](
 
 ### Live deployment in Mumbai
 
-The [public site](https://13.205.224.71/) runs on one EC2 instance in `ap-south-1`. CloudFormation provisions the host, Elastic IP, IAM role and DynamoDB table. Sessions and real-time updates depend on the host. A host outage interrupts service. See the [deployment files and operations guide](infra/aws-live/README.md).
+The [public site](https://aegis.ascend-x.dev/) runs on one EC2 instance in `ap-south-1`. CloudFormation provisions the host, Elastic IP, IAM role and DynamoDB table. Sessions and real-time updates depend on the host. A host outage interrupts service. See the [deployment files and operations guide](infra/aws-live/README.md).
 
 ```mermaid
 flowchart LR

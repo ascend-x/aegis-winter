@@ -29,19 +29,27 @@ if ! docker inspect aegis-router >/dev/null 2>&1;then
   docker run --restart unless-stopped --name aegis-router --network host -d aegis-router:local >/dev/null
 fi
 if ! docker inspect aegis-app >/dev/null 2>&1;then
-  docker run --restart unless-stopped --name aegis-app --network host --env-file settings.env --env-file internal.env -v "$PWD/cache/server.crt:/cert.pem:ro" -d aegis-app:verified uvicorn backend.fargate:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --workers 2 >/dev/null
+  docker run --restart unless-stopped --name aegis-app --network host --env-file settings.env --env-file internal.env -v "$PWD/cache/server.crt:/cert.pem:ro" -d aegis-app:verified uvicorn backend.fargate:app --host 127.0.0.1 --port 8001 --proxy-headers --forwarded-allow-ips 127.0.0.1 --workers 2 >/dev/null
 fi
 for i in {1..45}; do
-  if curl -fs http://127.0.0.1:8000/_task/ready;then echo; break;fi
+  if curl -fs http://127.0.0.1:8001/_task/ready;then echo; break;fi
   sleep 2
 done
-curl -fsS http://127.0.0.1:8000/_task/ready
-ip=$(sed -n 's/^AEGIS_HOST=//p' settings.env)
+curl -fsS http://127.0.0.1:8001/_task/ready
+host=$(sed -n 's/^AEGIS_HOST=//p' settings.env)
+if [[ "$host" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+  certificate=(--preferred-profile shortlived --ip-address "$host")
+elif [[ "$host" =~ ^[a-z0-9][a-z0-9.-]*\.[a-z]+$ ]]; then
+  certificate=(-d "$host")
+else
+  echo "Expected an IPv4 address or lowercase DNS hostname in AEGIS_HOST" >&2
+  exit 1
+fi
 mkdir -p webroot/.well-known/acme-challenge letsencrypt
-if ! [ -s "letsencrypt/live/$ip/fullchain.pem" ];then
+if ! [ -s "letsencrypt/live/$host/fullchain.pem" ];then
   docker run -d --rm --name aegis-acme --network host -v "$PWD/webroot:/webroot:ro" caddy:2-alpine caddy file-server --root /webroot --listen :80 >/dev/null
   trap 'docker stop aegis-acme >/dev/null 2>&1 || true' EXIT
-  docker run --rm -v "$PWD/letsencrypt:/etc/letsencrypt" -v "$PWD/webroot:/webroot" certbot/certbot:latest certonly --non-interactive --agree-tos --register-unsafely-without-email --preferred-profile shortlived --webroot --webroot-path /webroot --ip-address "$ip"
+  docker run --rm -v "$PWD/letsencrypt:/etc/letsencrypt" -v "$PWD/webroot:/webroot" certbot/certbot:latest certonly --non-interactive --agree-tos --register-unsafely-without-email --webroot --webroot-path /webroot "${certificate[@]}"
   docker stop aegis-acme >/dev/null
   trap - EXIT
 fi
@@ -66,11 +74,11 @@ https://{$AEGIS_HOST} {
   request_body {
     max_size 128KB
   }
-  reverse_proxy 127.0.0.1:8000
+  reverse_proxy 127.0.0.1:8001
 }
 CADDY
 if ! docker inspect aegis-edge >/dev/null 2>&1;then
-  docker run --restart unless-stopped --name aegis-edge --network host -e AEGIS_HOST="$ip" -v "$PWD/letsencrypt:/etc/letsencrypt:ro" -v "$PWD/webroot:/webroot:ro" -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" -d caddy:2-alpine >/dev/null
+  docker run --restart unless-stopped --name aegis-edge --network host -e AEGIS_HOST="$host" -v "$PWD/letsencrypt:/etc/letsencrypt:ro" -v "$PWD/webroot:/webroot:ro" -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" -d caddy:2-alpine >/dev/null
 fi
 cat > renew.sh <<'RENEW'
 #!/bin/bash
@@ -106,4 +114,4 @@ systemctl daemon-reload
 systemctl enable --now aegis-renew.timer
 docker ps --format '{{.Names}} {{.Status}}'
 sleep 2
-curl -fsS --resolve "$ip:443:127.0.0.1" "https://$ip/ready"
+curl -fsS --resolve "$host:443:127.0.0.1" "https://$host/ready"
