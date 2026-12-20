@@ -6,9 +6,9 @@ A relief team has 200 donated blankets and four vans. One van breaks down, two v
 
 **[Open the live Delhi shelter directory](https://13.205.224.71/)** · [Service health](https://13.205.224.71/ready)
 
-Browse shelters and export the directory without signing in. Dispatch requires a private operator key. Use the local setup below to try both roles with your own keys and inventory.
+**Try it without an account.** Search for `NS 002`, open the shelter and compare its listed capacity with the nightly counts. Clear the search, filter by district and export a CSV. Dispatch requires a private operator key. The [local setup](#quick-start) creates both roles for an independent campaign.
 
-[Quick start](#quick-start) · [Architecture](#architecture) · [Try the dispatch scenario](#try-the-dispatch-scenario) · [AWS deployment](#aws-deployment) · [Tests](#verification) · [Winter Hacks write-up](submission/WRITEUP.md)
+[Build history](#build-history) · [Quick start](#quick-start) · [Architecture](#architecture) · [Try the dispatch scenario](#try-the-dispatch-scenario) · [AWS deployment](#aws-deployment) · [Tests](#verification) · [Winter Hacks write-up](submission/WRITEUP.md)
 
 ![Aegis Winter dispatch screen with Delhi shelter locations, vehicle routes, inventory and a shelter review queue](docs/dispatch.jpg)
 
@@ -23,6 +23,20 @@ Browse shelters and export the directory without signing in. Dispatch requires a
 | **155** sites with a usable pin and recent census | These passed the initial data checks. Road access, demand, fleet capacity and stock determine actual stops. |
 
 Counts change as reports arrive. The review queue explains why a site was held. A missing census is different from a reported zero.
+
+## Build history
+
+The first Git snapshot includes the working dispatch application. These milestones link to the changes as they were recorded.
+
+| Commit | What changed | Where to look |
+| --- | --- | --- |
+| [a9c9e83](https://github.com/ascend-x/aegis-winter/commit/a9c9e83b9504e392ea9ba36f0b0f2082b75fd462) | Built the Delhi shelter directory, allocation and road routing. Added Cedar permissions and pickup ownership checks. | [Planner](backend/planner.py) · [Dispatch tests](tests/test_dispatch.py) |
+| [eef5250](https://github.com/ascend-x/aegis-winter/commit/eef5250d64880ff6d7a68fc80db1aded4a19ec29) | Shared sessions and events across workers with Valkey. Added a two-zone CDK deployment option. | [Replica tests](tests/replicas.py) · [CDK stack](infra/stack.cjs) |
+| [cc15bb4](https://github.com/ascend-x/aegis-winter/commit/cc15bb452db90ab59e8a83fbfa22176cfa18b66b) | Documented the request flow and the race between two volunteers claiming one pickup. | [Pickup sequence](#what-happens-when-two-volunteers-claim-the-same-pickup) |
+| [404d9b1](https://github.com/ascend-x/aegis-winter/commit/404d9b192dbc8dd4a2d5cb579dbc8310d2c5cb1c) | Published the CloudFormation template and launcher for the live single-host deployment in Mumbai. | [Operations guide](infra/aws-live/README.md) |
+| [c483504](https://github.com/ascend-x/aegis-winter/commit/c4835048d7ddc549ff70cc82643da2352f395c3c) | Added a signed-out browser check for the deployed directory and private inventory boundary. | [Browser check](tests/public.cjs) |
+
+[View the full commit history](https://github.com/ascend-x/aegis-winter/commits/main/)
 
 ## Architecture
 
@@ -71,6 +85,7 @@ Use a disposable campaign for practice. The [browser test](tests/browser.cjs) au
 
 | Step | Action | Expected result |
 | --- | --- | --- |
+| Set up | In **Inventory**, choose **Set depot**, enter a name and verified coordinates, then save. | The depot appears as the starting point for routes. |
 | Receive | In **Inventory**, register four vans with capacity 60 each and record a receipt for 200 blankets. | Available stock is 200. |
 | Simulate | In **Ask Aegis**, take one van offline and open the scenario in **Digital Twin**. | Transport capacity falls to 180. Inventory stays at 200. |
 | Reserve | Return to the four-van plan, review the route manifest and approve it. | Stock moves from available to reserved, limited by eligible demand. |
@@ -216,7 +231,16 @@ In **Dispatch → Import CSV**, choose `code,lat,lng` for pins or `code,people,v
 
 ## Verification
 
-Start the local dependencies first. Browser and replica tests use disposable tables.
+**Check the live site** with Node.js 24 and Google Chrome. From the repository root, run the following commands. No AWS credentials or local services are required.
+
+```bash
+npm ci
+npm run test:public
+```
+
+The [public test](tests/public.cjs) checks readiness, verifies that signed-out inventory access returns HTTP 401, then searches for a shelter from the current report and opens its details in Chrome.
+
+**Test locally** after starting the dependencies in [Quick start](#quick-start). Browser and replica tests use disposable tables.
 
 | Command | Checks |
 | --- | --- |
